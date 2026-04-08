@@ -244,7 +244,7 @@ export async function POST(req: NextRequest) {
     let linksWithoutText = 0;
     let nofollowLinks = 0;
 
-    allLinks.each((_i: number, el: cheerio.Element) => {
+    allLinks.each((_i: number, el: any) => {
       const href = $(el).attr('href') || '';
       const text = $(el).text().trim();
       const ariaLabel = $(el).attr('aria-label');
