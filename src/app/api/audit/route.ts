@@ -1,414 +1,411 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as cheerio from 'cheerio';
-import tls from 'node:tls';
-import type { LighthouseAudit } from '@/types/audit';
 
-export const runtime = 'nodejs';
 export const maxDuration = 30;
 
-type HtmlAnalysis = {
-  title: string;
-  titleLength: number;
-  metaDescription: string;
-  metaDescriptionLength: number;
-  canonical: string;
-  h1Count: number;
-  headings: {
-    h1: number;
-    h2: number;
-    h3: number;
-  };
-  imagesTotal: number;
-  imagesMissingAlt: number;
-  internalLinks: number;
-  externalLinks: number;
-  hasViewport: boolean;
-  hasLang: boolean;
-  openGraphTags: number;
-  hasTwitterCard: boolean;
-};
-
-type TlsInfo = {
-  tlsVersion: string;
-  certificateIssuer: string;
-  certificateValidTo: string;
-};
-
-type PageSpeedPayload = {
-  lighthouseResult?: {
-    categories?: {
-      performance?: { score?: number };
-      accessibility?: { score?: number };
-      seo?: { score?: number };
-      'best-practices'?: { score?: number };
-    };
-    audits?: Record<
-      string,
-      {
-        title?: string;
-        displayValue?: string;
-        details?: { type?: string };
-      }
-    >;
-  };
-};
-
-function normalizeUrl(input: string) {
-  const trimmed = input.trim();
-  const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-  return new URL(withProtocol).toString();
+function formatBytes(bytes: number): string {
+  if (bytes === 0) return '0 Bytes';
+  const k = 1024;
+  const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
-async function fetchPageSpeed(url: string, strategy: 'mobile' | 'desktop'): Promise<LighthouseAudit | null> {
-  const endpoint = new URL('https://www.googleapis.com/pagespeedonline/v5/runPagespeed');
-  endpoint.searchParams.set('url', url);
-  endpoint.searchParams.set('strategy', strategy);
-  ['performance', 'accessibility', 'best-practices', 'seo'].forEach((category) => {
-    endpoint.searchParams.append('category', category);
-  });
+export async function POST(req: NextRequest) {
+  try {
+    const { url } = await req.json();
 
-  const response = await fetch(endpoint.toString(), {
-    headers: {
-      'user-agent': 'Mozilla/5.0 Genspark Website Audit',
-    },
-    next: { revalidate: 0 },
-  });
-
-  if (!response.ok) {
-    throw new Error(`PageSpeed request failed for ${strategy}`);
-  }
-
-  const data = (await response.json()) as PageSpeedPayload;
-  const lighthouse = data.lighthouseResult;
-  if (!lighthouse?.categories) {
-    return null;
-  }
-
-  const audits = lighthouse.audits ?? {};
-  const opportunityEntries = Object.values(audits)
-    .filter((audit) => audit.details?.type === 'opportunity' && audit.title)
-    .slice(0, 5)
-    .map((audit) => audit.title as string);
-
-  return {
-    scores: {
-      performance: Math.round((lighthouse.categories.performance?.score ?? 0) * 100),
-      accessibility: Math.round((lighthouse.categories.accessibility?.score ?? 0) * 100),
-      bestPractices: Math.round((lighthouse.categories['best-practices']?.score ?? 0) * 100),
-      seo: Math.round((lighthouse.categories.seo?.score ?? 0) * 100),
-    },
-    metrics: {
-      firstContentfulPaint: audits['first-contentful-paint']?.displayValue ?? 'N/A',
-      largestContentfulPaint: audits['largest-contentful-paint']?.displayValue ?? 'N/A',
-      totalBlockingTime: audits['total-blocking-time']?.displayValue ?? 'N/A',
-      cumulativeLayoutShift: audits['cumulative-layout-shift']?.displayValue ?? 'N/A',
-      speedIndex: audits['speed-index']?.displayValue ?? 'N/A',
-      interactive: audits['interactive']?.displayValue ?? 'N/A',
-    },
-    opportunities: opportunityEntries,
-  };
-}
-
-async function inspectPage(url: string) {
-  const started = Date.now();
-  const response = await fetch(url, {
-    redirect: 'follow',
-    headers: {
-      'user-agent': 'Mozilla/5.0 Genspark Website Audit',
-      accept: 'text/html,application/xhtml+xml',
-    },
-    next: { revalidate: 0 },
-  });
-  const html = await response.text();
-
-  return {
-    status: response.status,
-    headers: response.headers,
-    html,
-    finalUrl: response.url,
-    responseTimeMs: Date.now() - started,
-    pageSizeKb: Math.round(Buffer.byteLength(html, 'utf8') / 1024),
-  };
-}
-
-function analyzeHtml(html: string, currentUrl: string): HtmlAnalysis {
-  const $ = cheerio.load(html);
-  const currentHost = new URL(currentUrl).hostname;
-
-  let internalLinks = 0;
-  let externalLinks = 0;
-
-  $('a[href]').each((_, element) => {
-    const href = $(element).attr('href');
-    if (!href || href.startsWith('#') || href.startsWith('mailto:') || href.startsWith('tel:')) {
-      return;
+    if (!url) {
+      return NextResponse.json({ error: 'URL is required' }, { status: 400 });
     }
 
+    let parsedUrl: URL;
     try {
-      const resolved = new URL(href, currentUrl);
-      if (resolved.hostname === currentHost) {
-        internalLinks += 1;
-      } else {
-        externalLinks += 1;
-      }
+      parsedUrl = new URL(url);
     } catch {
-      // Ignore invalid links.
+      return NextResponse.json({ error: 'Invalid URL format' }, { status: 400 });
     }
-  });
 
-  const title = $('title').first().text().trim();
-  const metaDescription = $('meta[name="description"]').attr('content')?.trim() ?? '';
-  const imagesTotal = $('img').length;
-  const imagesMissingAlt = $('img')
-    .toArray()
-    .filter((image) => !$(image).attr('alt')?.trim()).length;
+    const startTime = Date.now();
 
-  return {
-    title,
-    titleLength: title.length,
-    metaDescription,
-    metaDescriptionLength: metaDescription.length,
-    canonical: $('link[rel="canonical"]').attr('href')?.trim() ?? '',
-    h1Count: $('h1').length,
-    headings: {
-      h1: $('h1').length,
-      h2: $('h2').length,
-      h3: $('h3').length,
-    },
-    imagesTotal,
-    imagesMissingAlt,
-    internalLinks,
-    externalLinks,
-    hasViewport: $('meta[name="viewport"]').length > 0,
-    hasLang: $('html').attr('lang') !== undefined,
-    openGraphTags: $('meta[property^="og:"]').length,
-    hasTwitterCard: $('meta[name="twitter:card"]').length > 0,
-  };
-}
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
 
-async function checkCrawlFiles(url: string) {
-  const origin = new URL(url).origin;
-  const [robotsResult, sitemapResult] = await Promise.allSettled([
-    fetch(`${origin}/robots.txt`, { next: { revalidate: 0 } }),
-    fetch(`${origin}/sitemap.xml`, { next: { revalidate: 0 } }),
-  ]);
+    let response: Response;
+    try {
+      response = await fetch(parsedUrl.toString(), {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; FreeWebAuditBot/1.0)',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.5',
+        },
+        redirect: 'follow',
+      });
+    } catch (fetchError: unknown) {
+      clearTimeout(timeout);
+      const errMsg = fetchError instanceof Error ? fetchError.message : 'Unknown error';
+      const errName = fetchError instanceof Error ? fetchError.name : '';
+      if (errName === 'AbortError') {
+        return NextResponse.json({ error: 'Request timed out. The website took too long to respond.' }, { status: 504 });
+      }
+      return NextResponse.json({ error: `Failed to fetch the website: ${errMsg}` }, { status: 502 });
+    }
 
-  return {
-    robotsTxtFound: robotsResult.status === 'fulfilled' && robotsResult.value.ok,
-    sitemapFound: sitemapResult.status === 'fulfilled' && sitemapResult.value.ok,
-  };
-}
+    clearTimeout(timeout);
 
-function getHeaderChecks(headers: Headers) {
-  const importantHeaders = [
-    'strict-transport-security',
-    'content-security-policy',
-    'x-frame-options',
-    'x-content-type-options',
-    'referrer-policy',
-    'permissions-policy',
-    'cross-origin-opener-policy',
-    'cross-origin-resource-policy',
-  ];
+    const loadTime = Date.now() - startTime;
+    const html = await response.text();
+    const pageSize = new Blob([html]).size;
+    const headers = response.headers;
+    const $ = cheerio.load(html);
 
-  return importantHeaders.map((name) => ({
-    name,
-    present: headers.has(name),
-    value: headers.get(name) ?? '',
-  }));
-}
+    // ===== PERFORMANCE =====
+    const performanceIssues: string[] = [];
+    const performancePasses: string[] = [];
+    let performanceScore = 100;
 
-async function getTlsCertificateInfo(hostname: string): Promise<TlsInfo> {
-  return new Promise((resolve) => {
-    const finish = (result: TlsInfo) => {
-      resolve(result);
+    if (loadTime > 3000) { performanceIssues.push(`Slow response time: ${loadTime}ms (should be < 3s)`); performanceScore -= 25; }
+    else if (loadTime > 1500) { performanceIssues.push(`Moderate response time: ${loadTime}ms (ideal < 1.5s)`); performanceScore -= 10; }
+    else { performancePasses.push(`Fast response time: ${loadTime}ms`); }
+
+    if (pageSize > 3000000) { performanceIssues.push(`Very large page size: ${formatBytes(pageSize)}`); performanceScore -= 25; }
+    else if (pageSize > 1000000) { performanceIssues.push(`Large page size: ${formatBytes(pageSize)} (should be < 1MB)`); performanceScore -= 15; }
+    else { performancePasses.push(`Page size is acceptable: ${formatBytes(pageSize)}`); }
+
+    const scripts = $('script[src]').length;
+    const styles = $('link[rel="stylesheet"]').length;
+    const totalImg = $('img').length;
+    const totalResources = scripts + styles + totalImg;
+
+    if (totalResources > 80) { performanceIssues.push(`Too many resources: ${totalResources} (should be < 80)`); performanceScore -= 15; }
+    else if (totalResources > 40) { performanceIssues.push(`Many resources: ${totalResources} (consider reducing)`); performanceScore -= 5; }
+    else { performancePasses.push(`Reasonable resource count: ${totalResources}`); }
+
+    const renderBlockingCSS = $('link[rel="stylesheet"]:not([media]):not([rel="preload"])').length;
+    if (renderBlockingCSS > 3) { performanceIssues.push(`${renderBlockingCSS} potentially render-blocking CSS files`); performanceScore -= 10; }
+
+    const nonAsyncScripts = $('script[src]:not([async]):not([defer]):not([type="module"])').length;
+    if (nonAsyncScripts > 3) { performanceIssues.push(`${nonAsyncScripts} render-blocking scripts (add async/defer)`); performanceScore -= 10; }
+    else if (nonAsyncScripts === 0 && scripts > 0) { performancePasses.push('All scripts use async/defer'); }
+
+    const lazyImages = $('img[loading="lazy"]').length;
+    if (totalImg > 5 && lazyImages === 0) { performanceIssues.push('No images use lazy loading'); performanceScore -= 5; }
+    else if (lazyImages > 0) { performancePasses.push(`${lazyImages}/${totalImg} images use lazy loading`); }
+
+    const preconnect = $('link[rel="preconnect"]').length;
+    const preload = $('link[rel="preload"]').length;
+    if (preconnect > 0 || preload > 0) { performancePasses.push(`Resource hints: ${preconnect} preconnect, ${preload} preload`); }
+
+    performanceScore = Math.max(0, performanceScore);
+
+    // ===== SEO =====
+    const seoIssues: string[] = [];
+    const seoPasses: string[] = [];
+    let seoScore = 100;
+
+    const title = $('title').text().trim() || null;
+    const titleLength = title ? title.length : 0;
+    if (!title) { seoIssues.push('Missing page title'); seoScore -= 20; }
+    else if (titleLength < 30) { seoIssues.push(`Title too short: ${titleLength} chars (ideal 50-60)`); seoScore -= 10; }
+    else if (titleLength > 60) { seoIssues.push(`Title too long: ${titleLength} chars (ideal 50-60)`); seoScore -= 5; }
+    else { seoPasses.push(`Good title length: ${titleLength} chars`); }
+
+    const description = $('meta[name="description"]').attr('content') || null;
+    const descriptionLength = description ? description.length : 0;
+    if (!description) { seoIssues.push('Missing meta description'); seoScore -= 15; }
+    else if (descriptionLength < 120) { seoIssues.push(`Meta description too short: ${descriptionLength} chars (ideal 150-160)`); seoScore -= 5; }
+    else if (descriptionLength > 160) { seoIssues.push(`Meta description too long: ${descriptionLength} chars (ideal 150-160)`); seoScore -= 5; }
+    else { seoPasses.push(`Good meta description length: ${descriptionLength} chars`); }
+
+    const h1Count = $('h1').length;
+    const h2Count = $('h2').length;
+    const h3Count = $('h3').length;
+    if (h1Count === 0) { seoIssues.push('Missing H1 heading'); seoScore -= 15; }
+    else if (h1Count > 1) { seoIssues.push(`Multiple H1 headings (${h1Count}) - should have exactly 1`); seoScore -= 10; }
+    else { seoPasses.push('Has exactly one H1 heading'); }
+    if (h2Count === 0) { seoIssues.push('No H2 subheadings found'); seoScore -= 5; }
+
+    const imgWithoutAlt = $('img:not([alt]), img[alt=""]').length;
+    if (imgWithoutAlt > 0) { seoIssues.push(`${imgWithoutAlt} images missing alt text`); seoScore -= Math.min(15, imgWithoutAlt * 3); }
+    else if (totalImg > 0) { seoPasses.push('All images have alt text'); }
+
+    const hasCanonical = $('link[rel="canonical"]').length > 0;
+    if (!hasCanonical) { seoIssues.push('Missing canonical URL tag'); seoScore -= 5; }
+    else { seoPasses.push('Canonical URL is defined'); }
+
+    const hasRobots = $('meta[name="robots"]').length > 0;
+
+    const hasOgTitle = $('meta[property="og:title"]').length > 0;
+    const hasOgDesc = $('meta[property="og:description"]').length > 0;
+    const hasOgImage = $('meta[property="og:image"]').length > 0;
+    const hasOgTags = hasOgTitle && hasOgDesc && hasOgImage;
+    if (!hasOgTags) { seoIssues.push('Missing Open Graph meta tags'); seoScore -= 5; }
+    else { seoPasses.push('Open Graph tags are present'); }
+
+    const hasTwitterCard = $('meta[name="twitter:card"]').length > 0;
+    const hasTwitterTitle = $('meta[name="twitter:title"]').length > 0;
+    const hasTwitterTags = hasTwitterCard && hasTwitterTitle;
+    if (!hasTwitterTags) { seoIssues.push('Missing Twitter Card meta tags'); seoScore -= 3; }
+    else { seoPasses.push('Twitter Card tags are present'); }
+
+    const bodyText = $('body').text().replace(/\s+/g, ' ').trim();
+    const wordCount = bodyText.split(' ').filter((w: string) => w.length > 0).length;
+    if (wordCount < 300) { seoIssues.push(`Low word count: ${wordCount} (aim for 300+)`); seoScore -= 10; }
+    else { seoPasses.push(`Good content length: ${wordCount} words`); }
+
+    seoScore = Math.max(0, seoScore);
+
+    // ===== SECURITY =====
+    const securityIssues: string[] = [];
+    const securityPasses: string[] = [];
+    let securityScore = 100;
+
+    const isHttps = parsedUrl.protocol === 'https:';
+    if (!isHttps) { securityIssues.push('Site does not use HTTPS'); securityScore -= 30; }
+    else { securityPasses.push('HTTPS is enabled'); }
+
+    const secHeaders: Record<string, string | null> = {
+      'x-frame-options': headers.get('x-frame-options'),
+      'x-content-type-options': headers.get('x-content-type-options'),
+      'strict-transport-security': headers.get('strict-transport-security'),
+      'content-security-policy': headers.get('content-security-policy'),
+      'x-xss-protection': headers.get('x-xss-protection'),
+      'referrer-policy': headers.get('referrer-policy'),
+      'permissions-policy': headers.get('permissions-policy'),
     };
 
-    const socket = tls.connect(
-      443,
-      hostname,
-      {
-        servername: hostname,
-        rejectUnauthorized: false,
-      },
-      () => {
-        const cert = socket.getPeerCertificate();
-        const protocol = socket.getProtocol();
-        finish({
-          tlsVersion: protocol || '',
-          certificateIssuer: cert?.issuer?.O || cert?.issuer?.CN || '',
-          certificateValidTo: cert?.valid_to || '',
-        });
-        socket.end();
-      },
+    if (!secHeaders['x-frame-options']) { securityIssues.push('Missing X-Frame-Options header (clickjacking protection)'); securityScore -= 10; }
+    else { securityPasses.push('X-Frame-Options header present'); }
+
+    if (!secHeaders['x-content-type-options']) { securityIssues.push('Missing X-Content-Type-Options header'); securityScore -= 10; }
+    else { securityPasses.push('X-Content-Type-Options header present'); }
+
+    if (!secHeaders['strict-transport-security'] && isHttps) { securityIssues.push('Missing HSTS header'); securityScore -= 10; }
+    else if (secHeaders['strict-transport-security']) { securityPasses.push('HSTS header present'); }
+
+    if (!secHeaders['content-security-policy']) { securityIssues.push('Missing Content-Security-Policy header'); securityScore -= 10; }
+    else { securityPasses.push('Content-Security-Policy header present'); }
+
+    if (!secHeaders['referrer-policy']) { securityIssues.push('Missing Referrer-Policy header'); securityScore -= 5; }
+    else { securityPasses.push('Referrer-Policy header present'); }
+
+    if (!secHeaders['permissions-policy']) { securityIssues.push('Missing Permissions-Policy header'); securityScore -= 5; }
+    else { securityPasses.push('Permissions-Policy header present'); }
+
+    const httpResources = $('script[src^="http:"], link[href^="http:"], img[src^="http:"]').length;
+    if (httpResources > 0 && isHttps) { securityIssues.push(`${httpResources} mixed content resources found`); securityScore -= 10; }
+    else if (isHttps) { securityPasses.push('No mixed content detected'); }
+
+    securityScore = Math.max(0, securityScore);
+
+    // ===== MOBILE =====
+    const mobileIssues: string[] = [];
+    const mobilePasses: string[] = [];
+    let mobileScore = 100;
+
+    const viewportMeta = $('meta[name="viewport"]');
+    const hasViewport = viewportMeta.length > 0;
+    const viewportContent = viewportMeta.attr('content') || null;
+
+    if (!hasViewport) { mobileIssues.push('Missing viewport meta tag'); mobileScore -= 30; }
+    else {
+      mobilePasses.push('Viewport meta tag is present');
+      if (viewportContent && !viewportContent.includes('width=device-width')) {
+        mobileIssues.push('Viewport does not include width=device-width'); mobileScore -= 10;
+      }
+      if (viewportContent && viewportContent.includes('user-scalable=no')) {
+        mobileIssues.push('Zoom is disabled (bad for accessibility)'); mobileScore -= 10;
+      }
+    }
+
+    const responsiveImages = $('img[srcset], picture source[srcset]').length > 0;
+    if (!responsiveImages && totalImg > 3) { mobileIssues.push('No responsive images detected (consider srcset)'); mobileScore -= 10; }
+    else if (responsiveImages) { mobilePasses.push('Responsive images detected'); }
+
+    const mediaQueries = (html.match(/@media/g) || []).length;
+    if (mediaQueries > 0) { mobilePasses.push(`${mediaQueries} CSS media queries found`); }
+    else { mobileIssues.push('No CSS media queries detected'); mobileScore -= 10; }
+
+    const touchIcon = $('link[rel="apple-touch-icon"], link[rel="apple-touch-icon-precomposed"]').length > 0;
+    if (touchIcon) { mobilePasses.push('Apple touch icon found'); }
+    else { mobileIssues.push('Missing Apple touch icon'); mobileScore -= 5; }
+
+    mobileScore = Math.max(0, mobileScore);
+
+    // ===== LINKS =====
+    const linkIssues: string[] = [];
+    const linkPasses: string[] = [];
+    let linkScore = 100;
+
+    const allLinks = $('a[href]');
+    let internalLinks = 0;
+    let externalLinks = 0;
+    let linksWithoutText = 0;
+    let nofollowLinks = 0;
+
+    allLinks.each((_i: number, el: cheerio.Element) => {
+      const href = $(el).attr('href') || '';
+      const text = $(el).text().trim();
+      const ariaLabel = $(el).attr('aria-label');
+      const rel = $(el).attr('rel') || '';
+
+      if (!text && !ariaLabel && $(el).find('img').length === 0) { linksWithoutText++; }
+      if (rel.includes('nofollow')) { nofollowLinks++; }
+
+      try {
+        if (href.startsWith('http')) {
+          const linkUrl = new URL(href);
+          if (linkUrl.hostname === parsedUrl.hostname) internalLinks++;
+          else externalLinks++;
+        } else if (href.startsWith('/') || href.startsWith('#') || href.startsWith('./')) {
+          internalLinks++;
+        } else if (!href.startsWith('mailto:') && !href.startsWith('tel:') && !href.startsWith('javascript:')) {
+          externalLinks++;
+        }
+      } catch {
+        // invalid URL
+      }
+    });
+
+    const totalLinks = internalLinks + externalLinks;
+    if (totalLinks === 0) { linkIssues.push('No links found on the page'); linkScore -= 20; }
+    else { linkPasses.push(`${totalLinks} total links found`); }
+
+    if (linksWithoutText > 0) { linkIssues.push(`${linksWithoutText} links without descriptive text`); linkScore -= Math.min(15, linksWithoutText * 3); }
+    else if (totalLinks > 0) { linkPasses.push('All links have descriptive text'); }
+
+    if (internalLinks === 0 && totalLinks > 0) { linkIssues.push('No internal links found'); linkScore -= 10; }
+    if (externalLinks === 0 && totalLinks > 5) { linkIssues.push('No external links (consider linking to authoritative sources)'); linkScore -= 5; }
+
+    linkScore = Math.max(0, linkScore);
+
+    // ===== TECHNICAL =====
+    const techIssues: string[] = [];
+    const techPasses: string[] = [];
+    let techScore = 100;
+
+    const hasDoctype = html.trimStart().toLowerCase().startsWith('<!doctype');
+    if (!hasDoctype) { techIssues.push('Missing DOCTYPE declaration'); techScore -= 10; }
+    else { techPasses.push('DOCTYPE is declared'); }
+
+    const charset = $('meta[charset]').attr('charset') || null;
+    if (!charset) { techIssues.push('Missing charset declaration'); techScore -= 5; }
+    else { techPasses.push(`Charset declared: ${charset}`); }
+
+    const language = $('html').attr('lang') || null;
+    if (!language) { techIssues.push('Missing lang attribute on <html>'); techScore -= 5; }
+    else { techPasses.push(`Language declared: ${language}`); }
+
+    const hasFavicon = $('link[rel="icon"], link[rel="shortcut icon"]').length > 0;
+    if (!hasFavicon) { techIssues.push('Missing favicon'); techScore -= 5; }
+    else { techPasses.push('Favicon is defined'); }
+
+    const hasStructuredData = $('script[type="application/ld+json"]').length > 0;
+    if (!hasStructuredData) { techIssues.push('No structured data (JSON-LD) found'); techScore -= 5; }
+    else { techPasses.push('Structured data (JSON-LD) found'); }
+
+    const inlineScriptsCount = $('script:not([src])').length;
+    const inlineStylesCount = $('style').length;
+    if (inlineScriptsCount > 10) { techIssues.push(`${inlineScriptsCount} inline scripts (consider externalizing)`); techScore -= 5; }
+    if (inlineStylesCount > 5) { techIssues.push(`${inlineStylesCount} inline style blocks (consider externalizing)`); techScore -= 5; }
+
+    const deprecated = $('center, font, marquee, blink, spacer').length;
+    if (deprecated > 0) { techIssues.push(`${deprecated} deprecated HTML tags found`); techScore -= 10; }
+    else { techPasses.push('No deprecated HTML tags'); }
+
+    techScore = Math.max(0, techScore);
+
+    // ===== OVERALL SCORE =====
+    const overallScore = Math.round(
+      performanceScore * 0.2 +
+      seoScore * 0.25 +
+      securityScore * 0.2 +
+      mobileScore * 0.15 +
+      linkScore * 0.1 +
+      techScore * 0.1
     );
 
-    socket.setTimeout(5000, () => {
-      socket.destroy();
-      finish({ tlsVersion: '', certificateIssuer: '', certificateValidTo: '' });
-    });
-
-    socket.on('error', () => {
-      finish({ tlsVersion: '', certificateIssuer: '', certificateValidTo: '' });
-    });
-  });
-}
-
-function average(values: number[]) {
-  if (values.length === 0) return 0;
-  return Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
-}
-
-function gradeFromScore(score: number) {
-  if (score >= 90) return 'A';
-  if (score >= 80) return 'B';
-  if (score >= 70) return 'C';
-  if (score >= 60) return 'D';
-  return 'F';
-}
-
-function buildRecommendations(params: {
-  seo: HtmlAnalysis & { robotsTxtFound: boolean; sitemapFound: boolean };
-  securityScore: number;
-  securityHeaders: Array<{ name: string; present: boolean; value: string }>;
-  mobile: LighthouseAudit | null;
-  desktop: LighthouseAudit | null;
-}) {
-  const recommendations: string[] = [];
-  const { seo, securityHeaders, securityScore, mobile, desktop } = params;
-
-  if (!seo.title) recommendations.push('Add a unique title tag so users and search engines can identify the page quickly.');
-  if (seo.titleLength > 60) recommendations.push('Shorten the title tag to roughly 50–60 characters to avoid truncation in search results.');
-  if (!seo.metaDescription) recommendations.push('Add a compelling meta description to improve search visibility and click-through rate.');
-  if (!seo.canonical) recommendations.push('Add a canonical URL to reduce duplicate-content ambiguity.');
-  if (seo.h1Count !== 1) recommendations.push('Use exactly one clear H1 heading to strengthen content hierarchy.');
-  if (seo.imagesMissingAlt > 0) recommendations.push(`Add descriptive alt text to ${seo.imagesMissingAlt} image(s).`);
-  if (!seo.hasViewport) recommendations.push('Add a viewport meta tag to improve mobile usability.');
-  if (!seo.hasLang) recommendations.push('Set the HTML lang attribute to help browsers and assistive technologies.');
-  if (!seo.robotsTxtFound) recommendations.push('Create a robots.txt file so crawlers can understand what to access.');
-  if (!seo.sitemapFound) recommendations.push('Publish a sitemap.xml file to help search engines index the site faster.');
-
-  if ((mobile?.scores.performance ?? 100) < 70) {
-    recommendations.push('Improve mobile performance by optimizing images, reducing JavaScript, and cutting render-blocking resources.');
-  }
-  if ((desktop?.scores.performance ?? 100) < 70) {
-    recommendations.push('Improve desktop performance with stronger caching, compression, and script optimization.');
-  }
-  if ((mobile?.scores.accessibility ?? 100) < 85) {
-    recommendations.push('Review accessibility issues such as labels, contrast, and semantic HTML structure.');
-  }
-  if ((mobile?.scores.bestPractices ?? 100) < 85) {
-    recommendations.push('Fix Lighthouse best-practice issues like insecure requests, console errors, and outdated code paths.');
-  }
-  if ((mobile?.scores.seo ?? 100) < 85) {
-    recommendations.push('Strengthen on-page SEO signals by improving metadata, crawlability, and structured content.');
-  }
-
-  const missingHeaders = securityHeaders.filter((header) => !header.present).map((header) => header.name);
-  if (missingHeaders.length > 0) {
-    recommendations.push(`Add missing security headers such as ${missingHeaders.slice(0, 3).join(', ')}.`);
-  }
-  if (securityScore < 70) {
-    recommendations.push('Harden transport security and security headers to improve resilience against common attacks.');
-  }
-
-  return recommendations.slice(0, 10);
-}
-
-export async function POST(request: NextRequest) {
-  try {
-    const body = (await request.json()) as { url?: string };
-    if (!body.url || typeof body.url !== 'string') {
-      return NextResponse.json({ error: 'Please provide a valid website URL.' }, { status: 400 });
-    }
-
-    const normalizedUrl = normalizeUrl(body.url);
-    const page = await inspectPage(normalizedUrl);
-    const seoFromHtml = analyzeHtml(page.html, page.finalUrl);
-
-    const [crawlFiles, mobileResult, desktopResult, tlsInfo] = await Promise.allSettled([
-      checkCrawlFiles(page.finalUrl),
-      fetchPageSpeed(page.finalUrl, 'mobile'),
-      fetchPageSpeed(page.finalUrl, 'desktop'),
-      page.finalUrl.startsWith('https://')
-        ? getTlsCertificateInfo(new URL(page.finalUrl).hostname)
-        : Promise.resolve({ tlsVersion: '', certificateIssuer: '', certificateValidTo: '' }),
-    ]);
-
-    const mobile = mobileResult.status === 'fulfilled' ? mobileResult.value : null;
-    const desktop = desktopResult.status === 'fulfilled' ? desktopResult.value : null;
-    const crawlability = crawlFiles.status === 'fulfilled'
-      ? crawlFiles.value
-      : { robotsTxtFound: false, sitemapFound: false };
-    const tls = tlsInfo.status === 'fulfilled'
-      ? tlsInfo.value
-      : { tlsVersion: '', certificateIssuer: '', certificateValidTo: '' };
-
-    const securityHeaders = getHeaderChecks(page.headers);
-    const securityScore = average([
-      page.finalUrl.startsWith('https://') ? 100 : 0,
-      Math.round((securityHeaders.filter((header) => header.present).length / securityHeaders.length) * 100),
-      tls.tlsVersion ? 100 : 40,
-    ]);
-
-    const scoreCandidates = [
-      mobile?.scores.performance,
-      mobile?.scores.seo,
-      mobile?.scores.accessibility,
-      mobile?.scores.bestPractices,
-      desktop?.scores.performance,
-      desktop?.scores.seo,
-      securityScore,
-    ].filter((value): value is number => typeof value === 'number');
-
-    const overallScore = average(scoreCandidates);
-    const seo = { ...seoFromHtml, ...crawlability };
-
-    return NextResponse.json({
-      auditedUrl: normalizedUrl,
-      fetchedUrl: page.finalUrl,
-      generatedAt: new Date().toISOString(),
-      overview: {
-        overallScore,
-        grade: gradeFromScore(overallScore),
-        statusCode: page.status,
-        pageSizeKb: page.pageSizeKb,
-        responseTimeMs: page.responseTimeMs,
-        usesHttps: page.finalUrl.startsWith('https://'),
+    const result = {
+      url: parsedUrl.toString(),
+      timestamp: new Date().toISOString(),
+      performance: {
+        score: performanceScore,
+        loadTime,
+        pageSize,
+        pageSizeFormatted: formatBytes(pageSize),
+        resourceCount: totalResources,
+        issues: performanceIssues,
+        passes: performancePasses,
       },
-      lighthouse: {
-        mobile,
-        desktop,
+      seo: {
+        score: seoScore,
+        title,
+        titleLength,
+        description,
+        descriptionLength,
+        h1Count,
+        h2Count,
+        h3Count,
+        imgWithoutAlt,
+        totalImages: totalImg,
+        hasCanonical,
+        hasRobots,
+        hasOgTags,
+        hasTwitterTags,
+        wordCount,
+        issues: seoIssues,
+        passes: seoPasses,
       },
-      seo,
       security: {
         score: securityScore,
-        https: page.finalUrl.startsWith('https://'),
-        tlsVersion: tls.tlsVersion,
-        certificateIssuer: tls.certificateIssuer,
-        certificateValidTo: tls.certificateValidTo,
-        headerChecks: securityHeaders,
+        isHttps,
+        headers: secHeaders,
+        issues: securityIssues,
+        passes: securityPasses,
+      },
+      mobile: {
+        score: mobileScore,
+        hasViewport,
+        viewportContent,
+        usesResponsiveImages: responsiveImages,
+        issues: mobileIssues,
+        passes: mobilePasses,
+      },
+      links: {
+        score: linkScore,
+        totalLinks,
+        internalLinks,
+        externalLinks,
+        linksWithoutText,
+        nofollowLinks,
+        issues: linkIssues,
+        passes: linkPasses,
       },
       technical: {
-        contentType: page.headers.get('content-type') ?? '',
-        server: page.headers.get('server') ?? '',
-        compressionEnabled: page.headers.has('content-encoding'),
-        finalUrl: page.finalUrl,
+        score: techScore,
+        doctype: hasDoctype,
+        charset,
+        language,
+        hasFavicon,
+        hasStructuredData,
+        inlineStyles: inlineStylesCount,
+        inlineScripts: inlineScriptsCount,
+        cssFiles: styles,
+        jsFiles: scripts,
+        issues: techIssues,
+        passes: techPasses,
       },
-      recommendations: buildRecommendations({
-        seo,
-        securityScore,
-        securityHeaders,
-        mobile,
-        desktop,
-      }),
-    });
-  } catch (error) {
+      overallScore,
+    };
+
+    return NextResponse.json(result);
+  } catch (error: unknown) {
+    console.error('Audit error:', error);
+    const errMsg = error instanceof Error ? error.message : 'An unexpected error occurred';
     return NextResponse.json(
-      {
-        error: error instanceof Error ? error.message : 'Unable to audit this website right now.',
-      },
-      { status: 500 },
+      { error: errMsg },
+      { status: 500 }
     );
   }
 }
