@@ -28,11 +28,6 @@ type HtmlAnalysis = {
   hasTwitterCard: boolean;
 };
 
-type HeaderCheck = {
-  title: string;
-  present: boolean;
-};
-
 type TlsInfo = {
   tlsVersion: string;
   certificateIssuer: string;
